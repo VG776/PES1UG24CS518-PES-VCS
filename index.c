@@ -23,6 +23,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <time.h>
+#include <inttypes.h>
+
+// Forward declaration (implemented in object.c)
+int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out);
 
 // ─── PROVIDED ────────────────────────────────────────────────────────────────
 
@@ -135,10 +140,57 @@ int index_status(const Index *index) {
 //
 // Returns 0 on success, -1 on error.
 int index_load(Index *index) {
-    // TODO: Implement index loading
-    // (See Lab Appendix for logical steps)
-    (void)index;
-    return -1;
+    index->count = 0;
+
+    FILE *f = fopen(INDEX_FILE, "r");
+    if (!f) {
+        // File doesn't exist (empty repository), return success with empty index
+        return 0;
+    }
+
+    while (index->count < MAX_INDEX_ENTRIES) {
+        IndexEntry *entry = &index->entries[index->count];
+        
+        uint32_t mode;
+        char hash_hex[HASH_HEX_SIZE + 1];
+        uint64_t mtime;
+        uint32_t size;
+        char path[512];
+
+        // Parse: mode hash mtime size path
+        int rc = fscanf(f, "%o %64s %" SCNu64 " %" SCNu32 " %511s\n",
+                        &mode, hash_hex, &mtime, &size, path);
+        
+        if (rc == EOF) break;
+        if (rc != 5) {
+            fclose(f);
+            return -1;
+        }
+
+        // Convert hex hash to binary
+        if (hex_to_hash(hash_hex, &entry->hash) != 0) {
+            fclose(f);
+            return -1;
+        }
+
+        entry->mode = mode;
+        entry->mtime_sec = mtime;
+        entry->size = size;
+        strncpy(entry->path, path, sizeof(entry->path) - 1);
+        entry->path[sizeof(entry->path) - 1] = '\0';
+
+        index->count++;
+    }
+
+    fclose(f);
+    return 0;
+}
+
+// Helper for qsort to compare index entries by path
+static int compare_index_entries(const void *a, const void *b) {
+    const IndexEntry *entry_a = (const IndexEntry *)a;
+    const IndexEntry *entry_b = (const IndexEntry *)b;
+    return strcmp(entry_a->path, entry_b->path);
 }
 
 // Save the index to .pes/index atomically.
@@ -152,10 +204,39 @@ int index_load(Index *index) {
 //
 // Returns 0 on success, -1 on error.
 int index_save(const Index *index) {
-    // TODO: Implement atomic index saving
-    // (See Lab Appendix for logical steps)
-    (void)index;
-    return -1;
+    // Create a mutable copy to sort without blowing the stack.
+    Index *sorted_index = malloc(sizeof(Index));
+    if (!sorted_index) return -1;
+    *sorted_index = *index;
+
+    // Sort entries by path for consistency
+    qsort(sorted_index->entries, sorted_index->count, sizeof(IndexEntry),
+          compare_index_entries);
+    
+    // Write to temp file
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", INDEX_FILE);
+    
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) return -1;
+
+    for (int i = 0; i < sorted_index->count; i++) {
+        IndexEntry *entry = &sorted_index->entries[i];
+        char hex[HASH_HEX_SIZE + 1];
+        hash_to_hex(&entry->hash, hex);
+        
+        fprintf(f, "%o %s %" PRIu64 " %" PRIu32 " %s\n",
+                entry->mode, hex, entry->mtime_sec, entry->size, entry->path);
+    }
+
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+
+    // Atomic rename
+    int rc = rename(tmp_path, INDEX_FILE);
+    free(sorted_index);
+    return rc;
 }
 
 // Stage a file for the next commit.
@@ -168,8 +249,60 @@ int index_save(const Index *index) {
 //
 // Returns 0 on success, -1 on error.
 int index_add(Index *index, const char *path) {
-    // TODO: Implement file staging
-    // (See Lab Appendix for logical steps)
-    (void)index; (void)path;
-    return -1;
+    // 1. Read file contents
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    // Get file size
+    fseek(f, 0, SEEK_END);
+    size_t file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    uint8_t *file_data = NULL;
+    if (file_size > 0) {
+        file_data = malloc(file_size);
+        if (!file_data) {
+            fclose(f);
+            return -1;
+        }
+
+        if (fread(file_data, 1, file_size, f) != file_size) {
+            free(file_data);
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+
+    // 2. Write as blob object
+    ObjectID blob_id;
+    if (object_write(OBJ_BLOB, file_data, file_size, &blob_id) != 0) {
+        free(file_data);
+        return -1;
+    }
+    free(file_data);
+
+    // 3. Get file metadata
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+
+    // 4. Find or create index entry
+    IndexEntry *entry = index_find(index, path);
+    if (!entry) {
+        // Not yet in index, add new entry
+        if (index->count >= MAX_INDEX_ENTRIES) return -1;
+        entry = &index->entries[index->count];
+        index->count++;
+        strncpy(entry->path, path, sizeof(entry->path) - 1);
+        entry->path[sizeof(entry->path) - 1] = '\0';
+    }
+
+    // Update entry
+    entry->mode = 0100644;  // Regular file
+    entry->hash = blob_id;
+    entry->mtime_sec = st.st_mtime;
+    entry->size = st.st_size;
+
+    // 5. Save index
+    return index_save(index);
 }
