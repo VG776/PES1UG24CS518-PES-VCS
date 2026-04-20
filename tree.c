@@ -10,11 +10,15 @@
 //   "100644 hello.txt\0" followed by 32 raw bytes of SHA-256
 
 #include "tree.h"
+#include "index.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+
+int index_load(Index *index) __attribute__((weak));
+int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) __attribute__((weak));
 
 // ─── Mode Constants ─────────────────────────────────────────────────────────
 
@@ -83,6 +87,95 @@ static int compare_tree_entries(const void *a, const void *b) {
     return strcmp(((const TreeEntry *)a)->name, ((const TreeEntry *)b)->name);
 }
 
+static int tree_from_prefix(const Index *index, const char *prefix, ObjectID *id_out) {
+    Tree tree;
+    tree.count = 0;
+
+    size_t prefix_len = strlen(prefix);
+
+    for (int i = 0; i < index->count; i++) {
+        const char *path = index->entries[i].path;
+
+        if (prefix_len > 0) {
+            if (strncmp(path, prefix, prefix_len) != 0 || path[prefix_len] != '/') {
+                continue;
+            }
+        }
+
+        const char *remainder = (prefix_len > 0) ? path + prefix_len + 1 : path;
+        const char *slash = strchr(remainder, '/');
+
+        if (!slash) {
+            TreeEntry *entry = &tree.entries[tree.count++];
+            entry->mode = index->entries[i].mode;
+            entry->hash = index->entries[i].hash;
+            snprintf(entry->name, sizeof(entry->name), "%s", remainder);
+        }
+    }
+
+    for (int i = 0; i < index->count; i++) {
+        const char *path = index->entries[i].path;
+
+        if (prefix_len > 0) {
+            if (strncmp(path, prefix, prefix_len) != 0 || path[prefix_len] != '/') {
+                continue;
+            }
+        }
+
+        const char *remainder = (prefix_len > 0) ? path + prefix_len + 1 : path;
+        const char *slash = strchr(remainder, '/');
+        if (!slash) {
+            continue;
+        }
+
+        size_t dir_len = (size_t)(slash - remainder);
+        char dir_name[256];
+        if (dir_len >= sizeof(dir_name)) {
+            return -1;
+        }
+        memcpy(dir_name, remainder, dir_len);
+        dir_name[dir_len] = '\0';
+
+        int already_seen = 0;
+        for (int j = 0; j < tree.count; j++) {
+            if (strcmp(tree.entries[j].name, dir_name) == 0) {
+                already_seen = 1;
+                break;
+            }
+        }
+        if (already_seen) {
+            continue;
+        }
+
+        char child_prefix[512];
+        if (prefix_len == 0) {
+            snprintf(child_prefix, sizeof(child_prefix), "%s", dir_name);
+        } else {
+            snprintf(child_prefix, sizeof(child_prefix), "%s/%s", prefix, dir_name);
+        }
+
+        ObjectID child_id;
+        if (tree_from_prefix(index, child_prefix, &child_id) != 0) {
+            return -1;
+        }
+
+        TreeEntry *entry = &tree.entries[tree.count++];
+        entry->mode = MODE_DIR;
+        entry->hash = child_id;
+        snprintf(entry->name, sizeof(entry->name), "%s", dir_name);
+    }
+
+    void *serialized = NULL;
+    size_t serialized_len = 0;
+    if (tree_serialize(&tree, &serialized, &serialized_len) != 0) {
+        return -1;
+    }
+
+    int rc = object_write(OBJ_TREE, serialized, serialized_len, id_out);
+    free(serialized);
+    return rc;
+}
+
 // Serialize a Tree struct into binary format for storage.
 // Caller must free(*data_out).
 // Returns 0 on success, -1 on error.
@@ -130,8 +223,30 @@ int tree_serialize(const Tree *tree, void **data_out, size_t *len_out) {
 //
 // Returns 0 on success, -1 on error.
 int tree_from_index(ObjectID *id_out) {
-    // TODO: Implement recursive tree building
-    // (See Lab Appendix for logical steps)
-    (void)id_out;
-    return -1;
+    if (!id_out) {
+        return -1;
+    }
+
+    if (!index_load || !object_write) {
+        return -1;
+    }
+
+    Index index;
+    if (index_load(&index) != 0) {
+        return -1;
+    }
+
+    if (index.count == 0) {
+        Tree empty_tree = {0};
+        void *serialized = NULL;
+        size_t serialized_len = 0;
+        if (tree_serialize(&empty_tree, &serialized, &serialized_len) != 0) {
+            return -1;
+        }
+        int rc = object_write(OBJ_TREE, serialized, serialized_len, id_out);
+        free(serialized);
+        return rc;
+    }
+
+    return tree_from_prefix(&index, "", id_out);
 }
